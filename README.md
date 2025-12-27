@@ -58,7 +58,20 @@ User Message → Agent (LLM decides) → [Tools if needed] → Agent → ... →
 - ✅ **In what order** to call them
 - ✅ **When to stop** and provide a final response
 
+<!-- Removed old simple chatbot section -->
 
+### ✅ New System (TRUE ReAct Agent)
+```python
+# LangGraph StateGraph - LLM Controls Everything
+workflow.add_conditional_edges(
+    "agent",
+    should_continue,   # LLM decides: use tools or respond?
+    {
+        "tools": "tools",  # Go to tools if LLM called them
+        "end": END         # End if LLM is done
+    }
+)
+workflow.add_edge("tools", "agent")  # After tools, back to agent
 ```
 
 **The agent CHOOSES its own path based on context!**

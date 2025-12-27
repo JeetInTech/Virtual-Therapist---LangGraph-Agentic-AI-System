@@ -83,8 +83,7 @@ checkpoints/
 .ipynb_checkpoints/
 *.ipynb
 
-# Configuration (remove config.json if it contains secrets)
-config.json
+# Configuration (track `config.json` in repo; ensure keys are placeholders)
 # OS specific
 Thumbs.db
 .DS_Store
