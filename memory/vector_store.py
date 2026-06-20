@@ -366,6 +366,45 @@ class VectorSessionManager:
         
         return '\n'.join(summary_parts)
     
+    async def search_sessions(self,
+                              query: str,
+                              session_id: str = None,
+                              top_k: int = 5) -> List[Dict[str, Any]]:
+        """
+        Search conversations via semantic similarity (called by main.py).
+
+        This is an async wrapper around find_similar_conversations so it
+        can be awaited from FastAPI route handlers.
+        """
+        try:
+            # Build ChromaDB where filter
+            where_filter: Dict[str, Any] = {}
+            if session_id:
+                where_filter["session_id"] = session_id
+
+            results = self.conversations_collection.query(
+                query_texts=[query],
+                n_results=top_k,
+                where=where_filter if where_filter else None,
+            )
+
+            matches = []
+            if results["documents"] and results["documents"][0]:
+                for i, doc in enumerate(results["documents"][0]):
+                    metadata = results["metadatas"][0][i] if results["metadatas"] else {}
+                    distance = results["distances"][0][i] if results["distances"] else 1.0
+                    matches.append({
+                        "text": doc,
+                        "metadata": metadata,
+                        "similarity_score": round(1 - distance, 4),
+                        "session_id": metadata.get("session_id", ""),
+                    })
+            return matches
+
+        except Exception as e:
+            logger.error(f"search_sessions failed: {e}")
+            return []
+
     def delete_user_data(self, user_id: str) -> bool:
         """
         Delete all data for a user (GDPR compliance)

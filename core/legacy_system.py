@@ -66,19 +66,19 @@ class UserProfile:
 class EncryptionManager:
     """Handles local encryption for user data"""
     
-    def __init__(self, user_password: str = None):
+    def __init__(self, user_password: str = None, salt: bytes = None):
         self.key = None
+        self.salt = salt or b'therapy_ai_salt_2024'
         if user_password:
             self.set_password(user_password)
     
     def set_password(self, password: str):
         """Generate encryption key from user password"""
         password_bytes = password.encode('utf-8')
-        salt = b'therapy_ai_salt_2024'  # In production, use random salt per user
         kdf = PBKDF2HMAC(
             algorithm=hashes.SHA256(),
             length=32,
-            salt=salt,
+            salt=self.salt,
             iterations=100000,
         )
         key = base64.urlsafe_b64encode(kdf.derive(password_bytes))
@@ -109,6 +109,7 @@ class UserMemoryManager:
         self.db_path = db_path
         self.encryption_manager = None
         self.current_user_id = None
+        self.current_salt = None
         self.init_database()
     
     def init_database(self):
@@ -126,6 +127,12 @@ class UserMemoryManager:
                 last_access TEXT NOT NULL
             )
         ''')
+        
+        # Add salt column if it doesn't exist
+        try:
+            cursor.execute('ALTER TABLE user_profiles ADD COLUMN salt TEXT')
+        except sqlite3.OperationalError:
+            pass
         
         # Session summaries table
         cursor.execute('''
@@ -167,19 +174,23 @@ class UserMemoryManager:
     def authenticate_user(self, user_id: str, password: str) -> bool:
         """Authenticate user and set up encryption"""
         try:
-            self.encryption_manager = EncryptionManager(password)
-            self.current_user_id = user_id
-            
-            # Check if user exists first
+            # Check if user exists first and get salt
             conn = sqlite3.connect(self.db_path)
             cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM user_profiles WHERE user_id = ?", (user_id,))
-            exists = cursor.fetchone()[0] > 0
+            cursor.execute("SELECT salt FROM user_profiles WHERE user_id = ?", (user_id,))
+            result = cursor.fetchone()
             conn.close()
             
-            if not exists:
+            if not result:
                 logger.warning(f"User {user_id} does not exist")
                 return False
+                
+            salt_hex = result[0]
+            salt = bytes.fromhex(salt_hex) if salt_hex else b'therapy_ai_salt_2024'
+            
+            self.encryption_manager = EncryptionManager(password, salt=salt)
+            self.current_user_id = user_id
+            self.current_salt = salt_hex
             
             # Test decryption with existing data
             profile = self.get_user_profile(user_id)
@@ -195,8 +206,10 @@ class UserMemoryManager:
     def create_user(self, user_id: str, password: str, preferred_name: str) -> bool:
         """Create new user with encrypted profile"""
         try:
-            self.encryption_manager = EncryptionManager(password)
+            salt = secrets.token_bytes(16)
+            self.encryption_manager = EncryptionManager(password, salt=salt)
             self.current_user_id = user_id
+            self.current_salt = salt.hex()
             
             # Create initial user profile
             profile = UserProfile(
@@ -230,9 +243,9 @@ class UserMemoryManager:
         
         cursor.execute('''
             INSERT OR REPLACE INTO user_profiles 
-            (user_id, encrypted_profile, created_date, last_access)
-            VALUES (?, ?, ?, ?)
-        ''', (profile.user_id, encrypted_profile, datetime.now().isoformat(), datetime.now().isoformat()))
+            (user_id, encrypted_profile, created_date, last_access, salt)
+            VALUES (?, ?, ?, ?, ?)
+        ''', (profile.user_id, encrypted_profile, datetime.now().isoformat(), datetime.now().isoformat(), self.current_salt))
         
         conn.commit()
         conn.close()
@@ -1208,6 +1221,130 @@ Therapeutic response:"""
         
         return suggestions
     
+    # ------------------------------------------------------------------
+    # Methods called by main.py API routes
+    # ------------------------------------------------------------------
+
+    def get_dashboard_data(self, user_id: Optional[str] = None) -> Dict[str, Any]:
+        """Return dashboard data for the given user (or the current user)."""
+        uid = user_id or self.current_user_id
+        if not uid or self.privacy_mode:
+            return {
+                "user_profile": {"preferred_name": "Guest", "last_activity": None, "total_sessions": 0},
+                "active_goals": [],
+                "insights": {
+                    "average_session_effectiveness": 0,
+                    "most_effective_techniques": [],
+                    "recent_progress": "no_data",
+                },
+                "suggestions": ["Start a conversation to begin your therapeutic journey."],
+            }
+        return self.get_user_dashboard()
+
+    def get_session_history(self, session_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return conversation history for *session_id*.
+
+        Currently returns recent encrypted session summaries associated
+        with the active user.  Per-message chat history is kept in
+        frontend local storage; this endpoint supplements that with
+        server-side session metadata.
+        """
+        uid = self.current_user_id
+        if not uid or self.privacy_mode:
+            return []
+
+        summaries = self.memory_manager.get_recent_sessions(uid, limit=limit)
+        history = []
+        for s in summaries:
+            history.append({
+                "session_id": s.session_id,
+                "date": s.date,
+                "duration_minutes": s.duration_minutes,
+                "dominant_emotions": s.dominant_emotions,
+                "topics_discussed": s.topics_discussed,
+                "techniques_used": s.techniques_used,
+                "effectiveness_rating": s.effectiveness_rating,
+                "key_insights": s.key_insights,
+            })
+        return history
+
+    def reset_session(self, session_id: str) -> Dict[str, Any]:
+        """Reset / clear a session so the user can start fresh."""
+        # The session is ephemeral (held in frontend state), so a
+        # "reset" simply creates a new session id and returns it.
+        new_id = self.create_session(user_id=self.current_user_id)
+        return {
+            "old_session_id": session_id,
+            "new_session_id": new_id,
+            "message": "Session reset. A new session has been started.",
+        }
+
+    def update_session_settings(self, session_id: str, settings: Dict[str, Any]) -> Dict[str, Any]:
+        """Apply runtime settings (theme, privacy level, etc.)."""
+        # Persist privacy-related flags
+        if "privacy_mode" in settings:
+            self.privacy_mode = bool(settings["privacy_mode"])
+        if "retention_days" in settings and self.current_user_id:
+            try:
+                conn = sqlite3.connect(self.memory_manager.db_path)
+                cursor = conn.cursor()
+                cursor.execute(
+                    "UPDATE privacy_consents SET retention_days = ?, last_updated = ? WHERE user_id = ?",
+                    (int(settings["retention_days"]), datetime.now().isoformat(), self.current_user_id),
+                )
+                conn.commit()
+                conn.close()
+            except Exception as e:
+                logger.warning(f"Failed to update retention_days: {e}")
+
+        return {"session_id": session_id, "applied_settings": settings}
+
+    def get_session_stats(self, session_id: str) -> Dict[str, Any]:
+        """Return lightweight statistics for a session."""
+        uid = self.current_user_id
+        if not uid or self.privacy_mode:
+            return {
+                "session_id": session_id,
+                "total_messages": 0,
+                "duration_minutes": 0,
+                "dominant_emotion": "neutral",
+                "techniques_used": [],
+            }
+
+        summaries = self.memory_manager.get_recent_sessions(uid, limit=50)
+        match = next((s for s in summaries if s.session_id == session_id), None)
+        if match:
+            return {
+                "session_id": match.session_id,
+                "total_messages": 0,  # not tracked yet
+                "duration_minutes": match.duration_minutes,
+                "dominant_emotion": match.dominant_emotions[0] if match.dominant_emotions else "neutral",
+                "techniques_used": match.techniques_used,
+                "effectiveness_rating": match.effectiveness_rating,
+            }
+        return {
+            "session_id": session_id,
+            "total_messages": 0,
+            "duration_minutes": 0,
+            "dominant_emotion": "neutral",
+            "techniques_used": [],
+        }
+
+    def request_consent(self, session_id: Optional[str] = None, data_types: list = None) -> Dict[str, Any]:
+        """Proxy for the privacy consent request flow."""
+        consent_info = self.request_privacy_consent()
+        consent_info["session_id"] = session_id
+        consent_info["requested_data_types"] = data_types or []
+        return consent_info
+
+    def delete_user_data(self, user_id: str) -> Dict[str, Any]:
+        """Delete data for a specific user id."""
+        self.memory_manager.delete_user_data(user_id)
+        if self.current_user_id == user_id:
+            self.privacy_mode = True
+            self.current_user_id = None
+        return {"status": "success", "message": f"All data for user {user_id} has been deleted."}
+
     def delete_all_user_data(self) -> Dict[str, Any]:
         """Delete all user data per user request"""
         if self.privacy_mode or not self.current_user_id:

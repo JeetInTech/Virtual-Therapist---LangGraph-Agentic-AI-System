@@ -24,15 +24,21 @@ from core.shared import get_text_analyzer, get_vector_manager
 # Setup logging
 logger = logging.getLogger(__name__)
 
+from dotenv import load_dotenv
+load_dotenv()
+
 # Load configuration
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "..", "config.json")
 with open(CONFIG_PATH, 'r') as f:
     config = json.load(f)
-    GROQ_API_KEY = config["llm"]["groq_api_key"]
     GROQ_MODEL = config["llm"].get("groq_model", "llama-3.3-70b-versatile")
 
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+if not GROQ_API_KEY:
+    logger.warning("GROQ_API_KEY not found in environment variables.")
+
 # Set environment variable for LangChain
-os.environ["GROQ_API_KEY"] = GROQ_API_KEY
+os.environ["GROQ_API_KEY"] = GROQ_API_KEY or ""
 
 # ============================================================================
 # State Definition - What the agent tracks

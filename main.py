@@ -4,12 +4,30 @@ Migrated from Flask to support async LangGraph agents, WebSocket, and real-time 
 """
 
 import os
+
+# Reduce noisy third-party startup logs before importing heavy dependencies.
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
+
 import json
 import base64
+import io
+import wave
 import logging
-from datetime import datetime
+import warnings
+from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List
 from pathlib import Path
+from dotenv import load_dotenv
+
+warnings.filterwarnings("ignore", category=FutureWarning, module=r"keras\..*")
+warnings.filterwarnings("ignore", category=UserWarning, module=r"pygame\..*")
+warnings.filterwarnings("ignore", message=r".*pkg_resources is deprecated as an API.*")
+
+# Load environment variables first
+load_dotenv()
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form, BackgroundTasks, Depends, Request, Body
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,9 +36,10 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 import uvicorn
+import speech_recognition as sr
 
 # Configure logging
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
 logger = logging.getLogger(__name__)
 
 # Import our organized modules
@@ -60,7 +79,7 @@ app.add_middleware(
 )
 
 # Initialize components
-print("🚀 Initializing FastAPI Virtual Therapist...")
+logger.info("Initializing FastAPI Virtual Therapist...")
 
 # Core System
 agentic_system = AgenticTherapySystem()
@@ -92,15 +111,21 @@ video_agent = VideoAgent()
 # Vector Session Manager (shared singleton)
 vector_manager = get_vector_manager()
 
-print("✅ All components initialized successfully!")
-print("✅ LangGraph Agent ready with 7 tools and ReAct loop!")
-print("✅ MultiModal Agent ready with 24 tools (voice/video/crisis)!")
-print("🤖 TRUE ReAct Agent ready - LLM autonomously chooses tools!")
+logger.info("All components initialized successfully")
+logger.info("LangGraph agent ready")
+logger.info("Multi-modal agent ready")
+logger.info("TRUE ReAct agent ready")
 
-# Setup static files and templates
+# Setup static files and frontend
 BASE_DIR = Path(__file__).resolve().parent
-app.mount("/static", StaticFiles(directory=str(BASE_DIR / "templates")), name="static")
-templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+FRONTEND_DIR = BASE_DIR / "frontend" / "dist"
+
+# Try to mount the frontend assets if they exist (for production)
+try:
+    if (FRONTEND_DIR / "assets").exists():
+        app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIR / "assets")), name="assets")
+except Exception as e:
+    logger.warning(f"Could not mount frontend assets: {e}")
 
 # ============================================================================
 # Helper Functions (migrated from Flask)
@@ -313,29 +338,6 @@ class MultimodalChat(BaseModel):
 # ============================================================================
 # Health & Status Routes
 # ============================================================================
-
-@app.get("/", response_class=HTMLResponse)
-async def index(request: Request):
-    """Serve the main frontend HTML page (migrated from Flask)"""
-    try:
-        return templates.TemplateResponse("index.html", {"request": request})
-    except Exception as e:
-        logger.error(f"Failed to serve index.html: {e}")
-        # Fallback to API info if template fails
-        return HTMLResponse(content="""
-            <html>
-                <head><title>Virtual Therapist</title></head>
-                <body>
-                    <h1>Virtual Therapist API v2.0</h1>
-                    <p>Frontend template not found. API is running.</p>
-                    <ul>
-                        <li><a href='/docs'>API Documentation (Swagger)</a></li>
-                        <li><a href='/redoc'>API Documentation (ReDoc)</a></li>
-                        <li><a href='/api'>API Info</a></li>
-                    </ul>
-                </body>
-            </html>
-        """)
 
 @app.get("/api")
 async def api_root():
@@ -999,7 +1001,19 @@ async def voice_listen(audio: UploadFile = File(...)):
     """Speech-to-text"""
     try:
         audio_data = await audio.read()
-        result = voice_agent.recognize_speech_from_audio(audio_data)
+        recognized_audio = None
+
+        try:
+            with wave.open(io.BytesIO(audio_data), 'rb') as wave_file:
+                sample_rate = wave_file.getframerate()
+                sample_width = wave_file.getsampwidth()
+                frames = wave_file.readframes(wave_file.getnframes())
+            recognized_audio = sr.AudioData(frames, sample_rate, sample_width)
+        except wave.Error:
+            with sr.AudioFile(io.BytesIO(audio_data)) as source:
+                recognized_audio = voice_agent.recognizer.record(source)
+
+        result = voice_agent.recognize_speech_from_audio(recognized_audio)
         return {"status": "success", "text": result.get("text", ""), "result": result}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -1128,6 +1142,233 @@ async def stop_video(video_data: VideoStop):
         raise HTTPException(status_code=500, detail=str(e))
 
 # ============================================================================
+# ============================================================================
+# Journal API Endpoints
+# ============================================================================
+
+import sqlite3
+
+def init_journal_db():
+    try:
+        conn = sqlite3.connect("user_memory.db")
+        cursor = conn.cursor()
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS journal_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                icon TEXT NOT NULL,
+                is_favorite INTEGER DEFAULT 0,
+                mood_feedback TEXT DEFAULT '😊',
+                created_at TEXT NOT NULL
+            )
+        ''')
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS seeded_users (
+                user_id TEXT PRIMARY KEY
+            )
+        ''')
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.error(f"Error initializing journal table: {e}")
+
+# Initialize on startup
+init_journal_db()
+
+class JournalCreate(BaseModel):
+    user_id: str
+    title: str
+    content: str
+
+class JournalUpdate(BaseModel):
+    title: Optional[str] = None
+    content: Optional[str] = None
+    is_favorite: Optional[int] = None
+    mood_feedback: Optional[str] = None
+
+@app.get("/api/journal/entries")
+async def get_journal_entries(user_id: str = "guest"):
+    try:
+        conn = sqlite3.connect("user_memory.db")
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        
+        # Check if we have already seeded for this specific user
+        cursor.execute("SELECT 1 FROM seeded_users WHERE user_id = ?", (user_id,))
+        already_seeded = cursor.fetchone() is not None
+        
+        if not already_seeded:
+            # Mark as seeded first to prevent re-entry
+            cursor.execute("INSERT OR IGNORE INTO seeded_users (user_id) VALUES (?)", (user_id,))
+            
+            # Seed 2 default demo reflections dynamically for this specific user ID
+            demo_entries = [
+                (
+                    user_id,
+                    "Finding calm in the middle of chaos",
+                    "Today was really busy, but I stopped for 5 minutes and practiced the Box Breathing technique. My shoulders dropped, my chest opened, and my mind cleared. It felt amazing. I am learning to appreciate these small, quiet moments of peace.",
+                    "🌿",
+                    1,
+                    "😊",
+                    datetime.now().isoformat()
+                ),
+                (
+                    user_id,
+                    "Learning to embrace imperfection",
+                    "Things didn't go exactly as planned today, and that's okay. I'm choosing to be kind to myself instead of critical. Growth isn't a straight line. I made it through, and that's more than enough.",
+                    "🍀",
+                    0,
+                    "🙂",
+                    (datetime.now() - timedelta(days=1)).isoformat()
+                )
+            ]
+            cursor.executemany(
+                "INSERT INTO journal_entries (user_id, title, content, icon, is_favorite, mood_feedback, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                demo_entries
+            )
+            conn.commit()
+            
+        cursor.execute(
+            "SELECT * FROM journal_entries WHERE user_id = ? ORDER BY datetime(created_at) DESC",
+            (user_id,)
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        
+        entries = []
+        for r in rows:
+            entries.append({
+                "id": r["id"],
+                "user_id": r["user_id"],
+                "title": r["title"],
+                "content": r["content"],
+                "icon": r["icon"],
+                "is_favorite": bool(r["is_favorite"]),
+                "mood_feedback": r["mood_feedback"],
+                "created_at": r["created_at"]
+            })
+        return entries
+    except Exception as e:
+        logger.error(f"Error fetching journals: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/journal/entries")
+async def create_journal_entry(entry: JournalCreate):
+    try:
+        icon = "🌿"
+        try:
+            analysis = text_analyzer.analyze_text(entry.content)
+            emotion = analysis.get("emotion", {}).get("dominant_emotion", "").lower()
+            if emotion in ["joy", "happy", "excited"]:
+                icon = "😊"
+            elif emotion in ["sadness", "grief", "disappointed"]:
+                icon = "🍂"
+            elif emotion in ["anger", "disgust"]:
+                icon = "🍁"
+            elif emotion in ["fear", "anxiety", "stressed"]:
+                icon = "🌾"
+            else:
+                icon = "🌿"
+        except Exception as ae:
+            logger.warning(f"Failed to analyze journal text: {ae}")
+            
+        created_at = datetime.now().isoformat()
+        
+        conn = sqlite3.connect("user_memory.db")
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO journal_entries (user_id, title, content, icon, is_favorite, mood_feedback, created_at) VALUES (?, ?, ?, ?, 0, '😊', ?)",
+            (entry.user_id, entry.title, entry.content, icon, created_at)
+        )
+        entry_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+        
+        return {
+            "status": "success",
+            "id": entry_id,
+            "user_id": entry.user_id,
+            "title": entry.title,
+            "content": entry.content,
+            "icon": icon,
+            "is_favorite": False,
+            "mood_feedback": "😊",
+            "created_at": created_at
+        }
+    except Exception as e:
+        logger.error(f"Error creating journal: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.put("/api/journal/entries/{entry_id}")
+async def update_journal_entry(entry_id: int, update_data: JournalUpdate):
+    try:
+        conn = sqlite3.connect("user_memory.db")
+        cursor = conn.cursor()
+        
+        updates = []
+        params = []
+        
+        if update_data.title is not None:
+            updates.append("title = ?")
+            params.append(update_data.title)
+        if update_data.content is not None:
+            updates.append("content = ?")
+            params.append(update_data.content)
+            try:
+                analysis = text_analyzer.analyze_text(update_data.content)
+                emotion = analysis.get("emotion", {}).get("dominant_emotion", "").lower()
+                if emotion in ["joy", "happy", "excited"]:
+                    icon = "😊"
+                elif emotion in ["sadness", "grief", "disappointed"]:
+                    icon = "🍂"
+                elif emotion in ["anger", "disgust"]:
+                    icon = "🍁"
+                elif emotion in ["fear", "anxiety", "stressed"]:
+                    icon = "🌾"
+                else:
+                    icon = "🌿"
+                updates.append("icon = ?")
+                params.append(icon)
+            except Exception as ae:
+                logger.warning(f"Failed to analyze updated journal text: {ae}")
+                
+        if update_data.is_favorite is not None:
+            updates.append("is_favorite = ?")
+            params.append(update_data.is_favorite)
+        if update_data.mood_feedback is not None:
+            updates.append("mood_feedback = ?")
+            params.append(update_data.mood_feedback)
+            
+        if not updates:
+            conn.close()
+            return {"status": "success", "message": "No changes made"}
+            
+        params.append(entry_id)
+        query = f"UPDATE journal_entries SET {', '.join(updates)} WHERE id = ?"
+        cursor.execute(query, params)
+        conn.commit()
+        conn.close()
+        
+        return {"status": "success", "message": "Journal updated successfully"}
+    except Exception as e:
+        logger.error(f"Error updating journal: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.delete("/api/journal/entries/{entry_id}")
+async def delete_journal_entry(entry_id: int):
+    try:
+        conn = sqlite3.connect("user_memory.db")
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM journal_entries WHERE id = ?", (entry_id,))
+        conn.commit()
+        conn.close()
+        return {"status": "success", "message": "Journal deleted successfully"}
+    except Exception as e:
+        logger.error(f"Error deleting journal: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 # WebSocket for Real-time Communication
 # ============================================================================
 
@@ -1225,6 +1466,82 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
         print(f"WebSocket error for session {session_id}: {str(e)}")
         manager.disconnect(session_id)
 
+@app.websocket("/ws/live/{session_id}")
+async def websocket_live_endpoint(websocket: WebSocket, session_id: str):
+    """
+    WebSocket endpoint for Gemini Multimodal Live API.
+    Expects raw PCM 16kHz audio from the browser, streams it to Gemini,
+    and returns Gemini's audio responses.
+    """
+    await websocket.accept()
+    
+    # Get user context using session_id
+    user_id = session_id.split('_')[0] if '_' in session_id else session_id
+    context_str = ""
+    try:
+        from core.shared import get_vector_manager
+        context = get_vector_manager().get_conversation_context(user_id, "")
+        if context and context.get("context_summary"):
+            context_str = context["context_summary"]
+    except Exception as e:
+        logger.warning(f"Failed to fetch context for live session: {e}")
+        
+    try:
+        from core.gemini_live import GeminiLiveProxy
+        proxy = GeminiLiveProxy()
+        
+        # We need an async context manager for Gemini connection
+        async with await proxy.connect(user_context=context_str, mode="breathing" if "breathing" in session_id.lower() else "therapy") as session:
+            
+            # Task to receive audio from client and send to Gemini
+            async def receive_from_client():
+                try:
+                    while True:
+                        # Client should send raw PCM audio frames
+                        data = await websocket.receive_bytes()
+                        await proxy.send_audio(session, data)
+                except WebSocketDisconnect:
+                    logger.info("Client disconnected from Live session.")
+                except Exception as e:
+                    logger.error(f"Error receiving from client: {e}")
+                    
+            # Task to receive audio from Gemini and send to client
+            async def receive_from_gemini():
+                try:
+                    async for response in session.receive():
+                        # Extract audio from response
+                        if hasattr(response, "server_content") and response.server_content is not None:
+                            model_turn = response.server_content.model_turn
+                            if model_turn:
+                                for part in model_turn.parts:
+                                    if hasattr(part, "inline_data") and part.inline_data:
+                                        if part.inline_data.data:
+                                            # Send PCM audio back to client
+                                            data = part.inline_data.data
+                                            if isinstance(data, str):
+                                                import base64
+                                                data = base64.b64decode(data)
+                                            await websocket.send_bytes(data)
+                except Exception as e:
+                    logger.error(f"Error receiving from Gemini: {e}")
+            
+            # Run both tasks concurrently
+            import asyncio
+            await asyncio.gather(
+                receive_from_client(),
+                receive_from_gemini()
+            )
+            
+    except Exception as e:
+        logger.error(f"Gemini Live error: {e}")
+        try:
+            await websocket.close(code=1011, reason=str(e))
+        except:
+            pass
+
+# ============================================================================
+# Crisis API Router Integration
+# WebSocket for Real-time Communication
 # ============================================================================
 # Crisis API Router Integration
 # ============================================================================
@@ -1233,20 +1550,54 @@ from crisis_fastapi import router as crisis_router
 app.include_router(crisis_router, prefix="/api/crisis", tags=["crisis"])
 
 # ============================================================================
+# Frontend SPA Catch-all Route
+# ============================================================================
+
+@app.get("/", response_class=HTMLResponse)
+@app.get("/{catchall:path}", response_class=HTMLResponse)
+async def index(request: Request, catchall: str = None):
+    """Serve the main frontend HTML page (React SPA)"""
+    # Don't intercept API or WebSocket calls
+    if catchall and (catchall.startswith("api/") or catchall.startswith("docs") or catchall.startswith("redoc") or catchall.startswith("ws")):
+        raise HTTPException(status_code=404, detail="Not Found")
+        
+    try:
+        if (FRONTEND_DIR / "index.html").exists():
+            return FileResponse(str(FRONTEND_DIR / "index.html"))
+        else:
+            raise Exception("index.html not found in frontend/dist")
+    except Exception as e:
+        logger.error(f"Failed to serve frontend: {e}")
+        return HTMLResponse(content="""
+            <html>
+                <head><title>Virtual Therapist</title></head>
+                <body>
+                    <h1>Virtual Therapist API v2.0</h1>
+                    <p>Frontend not built. Please run <code>npm run build</code> in the frontend directory, or access the frontend via the Vite dev server at port 5173.</p>
+                    <ul>
+                        <li><a href='/docs'>API Documentation (Swagger)</a></li>
+                        <li><a href='/api'>API Info</a></li>
+                    </ul>
+                </body>
+            </html>
+        """)
+
+# ============================================================================
 # Startup & Shutdown Events
 # ============================================================================
 
 @app.on_event("startup")
 async def startup_event():
     """Run on application startup"""
-    print("🚀 FastAPI Virtual Therapist starting up...")
-    print("✅ All systems ready!")
-    print("📖 API Documentation: http://localhost:8000/docs")
+    logger.info("FastAPI Virtual Therapist started")
+    logger.info("Frontend: http://localhost:8000/")
+    logger.info("API Docs: http://localhost:8000/docs")
+    logger.info("Health: http://localhost:8000/health")
 
 @app.on_event("shutdown")
 async def shutdown_event():
     """Run on application shutdown"""
-    print("🛑 FastAPI Virtual Therapist shutting down...")
+    logger.info("FastAPI Virtual Therapist shutting down...")
     # Cleanup resources if methods exist
     try:
         if hasattr(video_agent, 'cleanup'):
@@ -1254,27 +1605,40 @@ async def shutdown_event():
         if hasattr(voice_agent, 'cleanup'):
             voice_agent.cleanup()
     except Exception as e:
-        print(f"Cleanup warning: {e}")
-    print("✅ Cleanup complete!")
+        logger.warning(f"Cleanup warning: {e}")
+    logger.info("Cleanup complete")
 
 # ============================================================================
 # Main Entry Point
 # ============================================================================
 
 if __name__ == "__main__":
+    host = os.getenv("HOST", "0.0.0.0")
+    port = int(os.getenv("PORT", "8000"))
+    reload_enabled = os.getenv("UVICORN_RELOAD", "0") == "1"
+
+    logger.info("Starting server...")
+    logger.info(f"Frontend: http://localhost:{port}/")
+    logger.info(f"API Docs: http://localhost:{port}/docs")
+    logger.info(f"Hot Reload: {'enabled' if reload_enabled else 'disabled'}")
+
     uvicorn.run(
         "main:app",
-        host="0.0.0.0",
-        port=8000,
-        reload=True,  # Auto-reload on code changes
+        host=host,
+        port=port,
+        reload=reload_enabled,
+        reload_dirs=[".", "agents", "core", "tools", "memory", "templates"],
         reload_excludes=[
-            "session_data/*",
-            "vector_db/*",
-            "uploads/*",
-            "__pycache__/*",
+            "session_data/**",
+            "vector_db/**",
+            "uploads/**",
+            "logs/**",
+            "multimodal_profiles/**",
+            "__pycache__/**",
             "*.pyc",
             "*.log",
-            ".git/*",
+            ".git/**",
+            "*.sqlite3",
         ],
         log_level="info"
     )

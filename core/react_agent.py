@@ -31,14 +31,20 @@ from core.shared import get_text_analyzer, get_vector_manager
 # Setup logging
 logger = logging.getLogger(__name__)
 
+from dotenv import load_dotenv
+load_dotenv()
+
 # Load configuration
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "..", "config.json")
 with open(CONFIG_PATH, 'r') as f:
     config = json.load(f)
-    GROQ_API_KEY = config["llm"]["groq_api_key"]
     GROQ_MODEL = config["llm"].get("groq_model", "llama-3.3-70b-versatile")
 
-os.environ["GROQ_API_KEY"] = GROQ_API_KEY
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+if not GROQ_API_KEY:
+    logger.warning("GROQ_API_KEY not found in environment variables.")
+
+os.environ["GROQ_API_KEY"] = GROQ_API_KEY or ""
 
 # ============================================================================
 # Initialize Shared Resources
@@ -182,31 +188,6 @@ Physical exercise can also help release anger safely.""",
 
 
 @tool
-def retrieve_past_context(session_id: str, query: str) -> list:
-    """
-    Retrieve relevant past conversations using semantic search (RAG).
-    Use this to recall previous topics, patterns, or what the user shared before.
-    
-    Args:
-        session_id: The current session ID
-        query: What to search for in past conversations
-    """
-    try:
-        user_id = session_id.split('_')[0] if '_' in session_id else session_id
-        results = get_vector_manager().find_similar_conversations(
-            user_id=user_id,
-            query_text=query,
-            n_results=3
-        )
-        if results:
-            return [{"context": r.get("text", ""), "relevance": r.get("score", 0)} for r in results]
-        return [{"context": "No prior context found", "relevance": 0}]
-    except Exception as e:
-        logger.warning(f"RAG retrieval error: {e}")
-        return [{"context": "Unable to retrieve past context", "relevance": 0}]
-
-
-@tool
 def store_conversation(session_id: str, summary: str) -> dict:
     """
     Store important conversation insights for future reference.
@@ -288,7 +269,6 @@ tools = [
     analyze_sentiment,
     detect_crisis,
     get_coping_strategy,
-    retrieve_past_context,
     store_conversation,
     get_crisis_resources,
     suggest_grounding_exercise
@@ -324,7 +304,6 @@ You have tools to help you provide better support. USE THEM when appropriate:
 - `get_coping_strategy`: Use when user needs help with specific emotions
 - `get_crisis_resources`: Use when user needs professional help numbers
 - `suggest_grounding_exercise`: Use when user is overwhelmed or anxious
-- `retrieve_past_context`: Use to remember what user shared before
 - `store_conversation`: Use to save important insights
 
 **HOW TO DECIDE:**
@@ -359,10 +338,34 @@ def agent_node(state: AgentState) -> AgentState:
     """
     llm = create_llm()
     
-    # Prepare messages with system prompt
+    # Get user's recent context dynamically
+    context_str = ""
+    user_id = state.get("user_id")
     messages = list(state["messages"])
-    if not any(isinstance(m, SystemMessage) for m in messages):
-        messages = [SystemMessage(content=SYSTEM_PROMPT)] + messages
+    
+    if user_id:
+        # Find the last human message for query
+        last_human = ""
+        for m in reversed(messages):
+            if isinstance(m, HumanMessage):
+                last_human = m.content
+                break
+                
+        try:
+            context = get_vector_manager().get_conversation_context(user_id, last_human)
+            if context and context.get("context_summary"):
+                context_str = "\n\n**PAST CONTEXT (Information you already know about this user):**\n" + context["context_summary"]
+        except Exception as e:
+            logger.warning(f"Failed to get context: {e}")
+            
+    system_prompt_with_context = SYSTEM_PROMPT + context_str
+    
+    # Prepare messages with system prompt
+    # If the first message is a SystemMessage, replace it
+    if messages and isinstance(messages[0], SystemMessage):
+        messages[0] = SystemMessage(content=system_prompt_with_context)
+    else:
+        messages = [SystemMessage(content=system_prompt_with_context)] + messages
     
     # LLM decides: call tools OR respond
     response = llm.invoke(messages)

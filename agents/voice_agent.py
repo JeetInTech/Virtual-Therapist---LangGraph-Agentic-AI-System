@@ -382,7 +382,7 @@ class VoiceAgent:
 
     def recognize_speech_from_audio(self, audio_data) -> Dict[str, Any]:
         """Convert audio data to text using speech recognition"""
-        if not self.microphone:
+        if self.recognizer is None:
             return {
                 "success": False,
                 "error": "Speech recognition not available"

@@ -1,0 +1,38 @@
+.layout-container {
+  display: flex;
+  height: 100dvh;
+  width: 100%;
+  align-items: stretch;
+  background-color: var(--bg-main);
+  padding: 16px;
+  gap: 16px;
+  overflow: hidden;
+}
+
+.layout-main {
+  flex: 1;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-card);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+@media (max-width: 900px) {
+  .layout-container {
+    flex-direction: column;
+    height: auto;
+    min-height: 100dvh;
+    padding: 12px;
+    gap: 12px;
+    overflow: auto;
+  }
+
+  .layout-main {
+    min-height: 0;
+  }
+}
